@@ -1,0 +1,16 @@
+{
+  "_说明": "微博获客风控和过滤配置",
+  "max_comments_per_run": 5,
+  "max_comments_per_day": 100,
+  "max_comments_per_hour": 20,
+  "base_interval_seconds": 120,
+  "jitter_ratio": 0.4,
+  "active_hours_start": 8,
+  "active_hours_end": 23,
+  "max_article_age_days": 7,
+  "comment_max_chars": 300,
+  "min_comment_length": 10,
+  "max_search_keywords": 5,
+  "search_interval_seconds": 8,
+  "banned_keywords": []
+}
