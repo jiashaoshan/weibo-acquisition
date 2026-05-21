@@ -262,15 +262,17 @@ def acquire_comments(product_url: str, product_name: str = "",
     commented_mids = {str(h.get("mid", "")) for h in history}
     print(f"[INFO] 已评论 {len(commented_mids)} 条微博")
 
-    # 3. 搜索
-    all_posts = []
+    # 3. 搜索（轻量化：只搜 2 个关键词，减少触发反爬）
+    search_kws = search_kws[:2]  # 微博反爬严格，最多搜 2 个词
     for i, kw in enumerate(search_kws):
         if i > 0:
-            delay = random.uniform(5, 10)
+            delay = random.uniform(15, 25)  # 延长搜索间隔
             print(f"[INFO] 搜索间隔 {delay:.1f} 秒...")
             time.sleep(delay)
         posts = search_weibo(kw, cookie, xsrf)
         all_posts.extend(posts)
+
+    print(f"[INFO] {len(search_kws)} 个关键词共搜到 {len(all_posts)} 条")
 
     # 去重
     seen_mids = set()
@@ -296,7 +298,12 @@ def acquire_comments(product_url: str, product_name: str = "",
     if not new_posts:
         return {"success": True, "total": 0, "comments": [], "message": "无新微博"}
 
-    # 5. 批量生成评论
+    # 5. 批量生成评论（搜索后先冷却，避免触发微博反爬）
+    if not dry_run:
+        cooldown = random.uniform(60, 120)
+        print(f"[INFO] 搜索后冷却 {cooldown:.0f} 秒，避免触发微博反爬...")
+        time.sleep(cooldown)
+
     candidates = new_posts[:max_comments]
     posts_for_llm = [{
         "mid": p["mid"],

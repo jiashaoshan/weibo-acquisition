@@ -11,6 +11,7 @@
   "comment_max_chars": 300,
   "min_comment_length": 10,
   "max_search_keywords": 5,
-  "search_interval_seconds": 8,
+  "search_interval_seconds": 15,
+  "comment_cooldown_seconds": 90,
   "banned_keywords": []
 }
