@@ -44,11 +44,17 @@ def load_config() -> dict:
     return {}
 
 def load_cookie_and_xsrf() -> tuple:
-    """从 weibo.env 加载 Cookie 和 XSRF-TOKEN"""
-    cookie = os.environ.get("WEIBO_COOKIE", "")
+    """
+    从 weibo.env 加载双 Cookie：
+    - 搜索 Cookie（可反复使用，被标记也不影响搜索）
+    - 评论 Cookie（干净会话，只用于发评论，不要搜索）
+    
+    Returns: (search_cookie, comment_cookie, xsrf)
+    """
+    search_cookie = os.environ.get("WEIBO_COOKIE", "")
+    comment_cookie = os.environ.get("WEIBO_COMMENT_COOKIE", "")
     xsrf = os.environ.get("XSRF_TOKEN", "")
-    if cookie and xsrf:
-        return cookie, xsrf
+
     if os.path.exists(ENV_FILE):
         with open(ENV_FILE, "r", encoding="utf-8") as f:
             for line in f:
@@ -57,20 +63,26 @@ def load_cookie_and_xsrf() -> tuple:
                     continue
                 key, _, val = line.partition("=")
                 val = val.strip().strip('"').strip("'")
-                if key.strip() == "WEIBO_COOKIE" and val:
-                    cookie = val
-                if key.strip() == "XSRF_TOKEN" and val:
+                if key.strip() == "WEIBO_COOKIE" and val and not search_cookie:
+                    search_cookie = val
+                if key.strip() == "WEIBO_COMMENT_COOKIE" and val and not comment_cookie:
+                    comment_cookie = val
+                if key.strip() == "XSRF_TOKEN" and val and not xsrf:
                     xsrf = val
-    if not cookie:
-        raise ValueError("WEIBO_COOKIE 未配置，请设置 weibo.env 或环境变量")
+
+    if not search_cookie:
+        raise ValueError("WEIBO_COOKIE 未配置")
+    # 评论 Cookie 缺失时降级使用搜索 Cookie
+    if not comment_cookie:
+        print("[WARN] WEIBO_COMMENT_COOKIE 未配置，将使用搜索 Cookie（可能被限流）")
+        comment_cookie = search_cookie
     if not xsrf:
-        # 从 Cookie 中尝试提取 XSRF-TOKEN
-        m = re.search(r'XSRF-TOKEN=([^;]+)', cookie)
+        m = re.search(r'XSRF-TOKEN=([^;]+)', search_cookie)
         if m:
             xsrf = m.group(1)
-        else:
-            raise ValueError("XSRF_TOKEN 未配置")
-    return cookie, xsrf
+    if not xsrf:
+        raise ValueError("XSRF_TOKEN 未配置")
+    return search_cookie, comment_cookie, xsrf
 
 def load_history() -> list:
     if os.path.exists(HISTORY_FILE):
@@ -135,34 +147,36 @@ def search_weibo(keyword: str, cookie: str, xsrf: str, page: int = 1) -> List[Di
 
 def post_comment(mid: str, comment: str, cookie: str, xsrf: str,
                  dry_run: bool = False) -> dict:
-    """在指定微博下发表评论"""
+    """在指定微博下发表评论（使用 curl 避免 Python requests 的 Cookie 处理差异）"""
     if dry_run:
         print(f"[DRY-RUN] 评论: {comment[:50]}... → mid={mid}")
         return {"success": True, "message": "Dry run"}
 
+    import subprocess
+    from urllib.parse import quote as url_encode
+    # curl 直接发送，URL 编码评论内容避免特殊字符问题
+    data = f"id={mid}&mid={mid}&comment={url_encode(comment)}&st={xsrf}"
+    cmd = [
+        "curl", "-s", "--max-time", "20", "-X", "POST",
+        "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "-H", "Referer: https://weibo.com/",
+        "-H", "Content-Type: application/x-www-form-urlencoded",
+        "-H", "X-Requested-With: XMLHttpRequest",
+        "-H", f"X-XSRF-TOKEN: {xsrf}",
+        "-H", f"Cookie: {cookie}",
+        "-d", data,
+        "https://weibo.com/ajax/comments/create",
+    ]
     try:
-        resp = requests.post(WEIBO_COMMENT_URL,
-            headers={
-                **_build_headers(xsrf),
-                "Cookie": cookie,
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            data={
-                "id": mid,
-                "mid": mid,
-                "comment": comment,
-                "st": xsrf,
-            },
-            timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get("ok") == 1:
-            comment_id = (data.get("data", {}) or {}).get("id", mid)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        resp_data = json.loads(result.stdout)
+        if resp_data.get("ok") == 1:
+            comment_id = (resp_data.get("data", {}) or {}).get("id", mid)
             print(f"[INFO] ✅ 评论成功: mid={mid} cid={comment_id}")
             return {"success": True, "cid": comment_id}
         else:
-            print(f"[WARN] 评论失败 mid={mid}: {data}")
-            return {"success": False, "message": str(data)}
+            print(f"[WARN] 评论失败 mid={mid}: {resp_data.get('message', resp_data.get('msg',''))}")
+            return {"success": False, "message": str(resp_data)}
     except Exception as e:
         print(f"[ERROR] 评论异常 mid={mid}: {e}")
         return {"success": False, "message": str(e)}
@@ -244,10 +258,12 @@ def acquire_comments(product_url: str, product_name: str = "",
     """微博评论区获客主流程"""
     config = load_config()
     max_comments = min(max_comments, config.get("max_comments_per_run", 5))
-    cookie, xsrf = load_cookie_and_xsrf()
+    cookie, comment_cookie, xsrf = load_cookie_and_xsrf()
 
     print(f"[INFO] 微博评论区获客: {product_url}")
     print(f"[INFO] 最大评论: {max_comments}")
+    has_comment_cookie = comment_cookie != cookie
+    print(f"[INFO] 双Cookie模式: {'✅ (搜索/评论分离)' if has_comment_cookie else '⚠️ (共用Cookie)'}")
 
     # 1. 关键词
     if not keywords:
@@ -263,6 +279,7 @@ def acquire_comments(product_url: str, product_name: str = "",
     print(f"[INFO] 已评论 {len(commented_mids)} 条微博")
 
     # 3. 搜索（轻量化：只搜 2 个关键词，减少触发反爬）
+    all_posts = []
     search_kws = search_kws[:2]  # 微博反爬严格，最多搜 2 个词
     for i, kw in enumerate(search_kws):
         if i > 0:
@@ -298,10 +315,11 @@ def acquire_comments(product_url: str, product_name: str = "",
     if not new_posts:
         return {"success": True, "total": 0, "comments": [], "message": "无新微博"}
 
-    # 5. 批量生成评论（搜索后先冷却，避免触发微博反爬）
-    if not dry_run:
+    # 5. 批量生成评论
+    if not dry_run and not has_comment_cookie:
+        # 单 Cookie 模式需要冷却，双 Cookie 模式不需要
         cooldown = random.uniform(60, 120)
-        print(f"[INFO] 搜索后冷却 {cooldown:.0f} 秒，避免触发微博反爬...")
+        print(f"[INFO] 搜索后冷却 {cooldown:.0f} 秒...")
         time.sleep(cooldown)
 
     candidates = new_posts[:max_comments]
@@ -323,7 +341,7 @@ def acquire_comments(product_url: str, product_name: str = "",
         if i > 0 and not dry_run:
             anti_scrape_delay(config)
 
-        result = post_comment(cd["mid"], cd["comment"], cookie, xsrf, dry_run)
+        result = post_comment(cd["mid"], cd["comment"], comment_cookie, xsrf, dry_run)
         if result["success"]:
             record = {
                 "mid": cd["mid"],
